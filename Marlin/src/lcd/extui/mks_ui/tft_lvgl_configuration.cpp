@@ -61,7 +61,7 @@ XPT2046 touch;
 #endif
 
 #if ENABLED(MKS_WIFI_MODULE)
-  #include "wifi_module.h"
+  #include "../../../feature/mks_wifi/wifi_module.h"
 #endif
 
 #include <SPI.h>
@@ -85,7 +85,7 @@ lv_group_t*  g;
 uint16_t DeviceCode = 0x9488;
 extern uint8_t sel_id;
 
-uint8_t bmp_public_buf[16 * 1024];
+alignas(4) uint8_t bmp_public_buf[16 * 1024]; // Sent to the TFT as 16-bit pixels by DMA
 uint8_t public_buf[513];
 
 extern bool flash_preview_begin, default_preview_flg, gcode_preview_over;
@@ -354,14 +354,14 @@ lv_fs_res_t spi_flash_open_cb (lv_fs_drv_t * drv, void * file_p, const char * pa
   return LV_FS_RES_OK;
 }
 
-lv_fs_res_t spi_flash_close_cb (lv_fs_drv_t * drv, void * file_p) {
+lv_fs_res_t spi_flash_close_cb(lv_fs_drv_t * drv, void * file_p) {
   lv_fs_res_t res = LV_FS_RES_OK;
   /* Add your code here */
   pic_read_addr_offset = pic_read_base_addr;
   return res;
 }
 
-lv_fs_res_t spi_flash_read_cb (lv_fs_drv_t * drv, void * file_p, void * buf, uint32_t btr, uint32_t * br) {
+lv_fs_res_t spi_flash_read_cb(lv_fs_drv_t * drv, void * file_p, void * buf, uint32_t btr, uint32_t * br) {
   lv_pic_test((uint8_t *)buf, pic_read_addr_offset, btr);
   *br = btr;
   return LV_FS_RES_OK;

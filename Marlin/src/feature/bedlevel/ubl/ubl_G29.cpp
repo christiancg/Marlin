@@ -208,7 +208,8 @@
  *
  *                    P4 moves to the closest Mesh Point (and/or the given X Y), raises the nozzle above the mesh height
  *                    by the given 'H' offset (or default 0), and waits while the controller is used to adjust the nozzle
- *                    height. On click the displayed height is saved in the mesh.
+ *                    height. On click the displayed height (minus any given 'H') is saved in the mesh. With no
+ *                    adjustment the point is not changed.
  *
  *                    Start Phase 4 at a specific location with X and Y. Adjust a specific number of Mesh Points with
  *                    the 'R' (Repeat) parameter. (If 'R' is left out, the whole matrix is assumed.) This command can be
@@ -246,8 +247,8 @@
  *                    current state of the Unified Bed Leveling system in the EEPROM.
  *
  *   S #   Store      Store the current Mesh at the specified location in EEPROM. Activate this location
- *                    for subsequent Load and Store operations. Valid storage slot numbers begin at 0 and
- *                    extend to a limit related to the available EEPROM storage.
+ *                    for subsequent Load and Store operations. Valid storage slot numbers range from 0
+ *                    to the highest index permitted, based on available EEPROM storage.
  *
  *   S -1  Store      Print the current Mesh as G-code that can be used to restore the mesh anytime.
  *
@@ -302,14 +303,15 @@
 
 G29_parameters_t unified_bed_leveling::param;
 
-void unified_bed_leveling::G29() {
+#ifdef EVENT_GCODE_AFTER_G29
+  bool ubl_probe_deployed = false;
+  #define SET_UBL_PROBE_DEPLOYED(N) ubl_probe_deployed = N
+#else
+  #define SET_UBL_PROBE_DEPLOYED(N)
+#endif
 
-  #ifdef EVENT_GCODE_AFTER_G29
-    bool probe_deployed = false;
-    #define SET_PROBE_DEPLOYED(N) probe_deployed = N
-  #else
-    #define SET_PROBE_DEPLOYED(N)
-  #endif
+void unified_bed_leveling::G29() {
+  SET_UBL_PROBE_DEPLOYED(false);
 
   if (G29_parse_parameters()) return; // Abort on parameter error
 
@@ -320,7 +322,7 @@ void unified_bed_leveling::G29() {
   TERN_(FT_MOTION, FTM_DISABLE_IN_SCOPE());
 
   // Handle homing and initial setup
-  if (may_move) G29_handle_homing_and_setup();
+  if (may_move && !G29_handle_homing_and_setup()) return;
 
   // Handle mesh invalidation (I parameter)
   if (parser.seen('I')) G29_handle_invalidate();
@@ -367,24 +369,35 @@ void unified_bed_leveling::G29_handle_post_processing() {
   //
 
   if (parser.seen('L')) {     // Load Current Mesh Data
-    param.KLS_storage_slot = parser.has_value() ? (int8_t)parser.value_int() : storage_slot;
 
-    int16_t a = settings.calc_num_meshes();
+    #if !HAS_MESH_STORAGE
 
-    if (!a) {
       SERIAL_ECHOLNPGM("?EEPROM storage not available.");
       return;
-    }
 
-    if (!WITHIN(param.KLS_storage_slot, 0, a - 1)) {
-      SERIAL_ECHOLN(F("?Invalid "), F("storage slot.\n?Use 0 to "), a - 1);
-      return;
-    }
+    #else // HAS_MESH_STORAGE
 
-    settings.load_mesh(param.KLS_storage_slot);
-    storage_slot = param.KLS_storage_slot;
+      const int slot = parser.has_value() ? parser.value_int() : storage_slot;
 
-    SERIAL_ECHOLNPGM(STR_DONE);
+      const int16_t a = settings.calc_num_meshes();
+
+      if (!a) {
+        SERIAL_ECHOLNPGM("?EEPROM storage not available.");
+        return;
+      }
+
+      if (!WITHIN(slot, 0, a - 1)) {
+        SERIAL_ECHOLN(F("?Invalid "), F("storage slot. (0.."), a - 1, C(')'));
+        return;
+      }
+
+      param.KLS_storage_slot = (int8_t)slot;
+      settings.load_mesh(param.KLS_storage_slot);
+      storage_slot = param.KLS_storage_slot;
+
+      SERIAL_ECHOLNPGM(STR_DONE);
+
+    #endif // HAS_MESH_STORAGE
   }
 
   //
@@ -392,27 +405,38 @@ void unified_bed_leveling::G29_handle_post_processing() {
   //
 
   else if (parser.seen('S')) {     // Store (or Save) Current Mesh Data
-    param.KLS_storage_slot = parser.has_value() ? (int8_t)parser.value_int() : storage_slot;
 
-    if (param.KLS_storage_slot == -1)               // Special case: 'Export' the mesh to the
-      return report_current_mesh();                 // host so it can be saved in a file.
+    #if !HAS_MESH_STORAGE
 
-    int16_t a = settings.calc_num_meshes();
-
-    if (!a) {
       SERIAL_ECHOLNPGM("?EEPROM storage not available.");
       goto LEAVE;
-    }
 
-    if (!WITHIN(param.KLS_storage_slot, 0, a - 1)) {
-      SERIAL_ECHOLN(F("?Invalid "), F("storage slot.\n?Use 0 to "), a - 1);
-      goto LEAVE;
-    }
+    #else // HAS_MESH_STORAGE
 
-    settings.store_mesh(param.KLS_storage_slot);
-    storage_slot = param.KLS_storage_slot;
+      const int slot = parser.has_value() ? parser.value_int() : storage_slot;
 
-    SERIAL_ECHOLNPGM(STR_DONE);
+      if (slot == -1)                                 // Special case: 'Export' the mesh to the
+        return report_current_mesh();                 // host so it can be saved in a file.
+
+      const int16_t a = settings.calc_num_meshes();
+
+      if (!a) {
+        SERIAL_ECHOLNPGM("?EEPROM storage not available.");
+        goto LEAVE;
+      }
+
+      if (!WITHIN(slot, 0, a - 1)) {
+        SERIAL_ECHOLN(F("?Invalid "), F("storage slot. (0.."), a - 1, C(')'));
+        goto LEAVE;
+      }
+
+      param.KLS_storage_slot = (int8_t)slot;
+      settings.store_mesh(param.KLS_storage_slot);
+      storage_slot = param.KLS_storage_slot;
+
+      SERIAL_ECHOLNPGM(STR_DONE);
+
+    #endif // HAS_MESH_STORAGE
   }
 
   if (parser.seen_test('T'))
@@ -429,7 +453,7 @@ void unified_bed_leveling::G29_handle_post_processing() {
 
   #ifdef EVENT_GCODE_AFTER_G29
     if (DEBUGGING(LEVELING)) DEBUG_ECHOLNPGM("After G29 G-code: ", EVENT_GCODE_AFTER_G29);
-    if (probe_deployed) {
+    if (ubl_probe_deployed) {
       planner.synchronize();
       gcode.process_subcommands_now(F(EVENT_GCODE_AFTER_G29));
     }
@@ -443,10 +467,13 @@ void unified_bed_leveling::G29_handle_post_processing() {
  * @return true if successful, false if error occurred
  */
 bool unified_bed_leveling::G29_handle_phase_ops() {
-  if (WITHIN(param.P_phase, 0, 1) && storage_slot == -1) {
-    storage_slot = 0;
-    SERIAL_ECHOLNPGM("Default storage slot 0 selected.");
-  }
+
+  #if HAS_MESH_STORAGE
+    if (WITHIN(param.P_phase, 0, 1) && storage_slot == -1) {
+      storage_slot = 0;
+      SERIAL_ECHOLNPGM("Default storage slot 0 selected.");
+    }
+  #endif
 
   switch (param.P_phase) {
     case 0:
@@ -472,7 +499,7 @@ bool unified_bed_leveling::G29_handle_phase_ops() {
         probe_entire_mesh(param.XY_pos, parser.seen_test('T'), parser.seen_test('E'), parser.seen_test('U'));
 
         motion.report_position();
-        SET_PROBE_DEPLOYED(true);
+        SET_UBL_PROBE_DEPLOYED(true);
       } break;
 
     #endif // HAS_BED_PROBE
@@ -510,7 +537,7 @@ bool unified_bed_leveling::G29_handle_phase_ops() {
             SERIAL_ECHOLNPGM("?Error in Business Card measurement.");
             return false;
           }
-          SET_PROBE_DEPLOYED(true);
+          SET_UBL_PROBE_DEPLOYED(true);
         }
 
         if (!motion.can_reach(param.XY_pos)) {
@@ -612,10 +639,9 @@ bool unified_bed_leveling::G29_handle_phase_ops() {
 
 /**
  * Handle homing and initial setup for G29 command
- * @param may_move Whether the command requires printer movement
- * @return true if successful, false if error occurred
+ * @return true if successful, false if homing was aborted
  */
-void unified_bed_leveling::G29_handle_homing_and_setup() {
+bool unified_bed_leveling::G29_handle_homing_and_setup() {
   planner.synchronize();
   #if ALL(DWIN_LCD_PROUI, ZHOME_BEFORE_LEVELING)
     save_ubl_active_state_and_disable();
@@ -625,6 +651,8 @@ void unified_bed_leveling::G29_handle_homing_and_setup() {
     // Send 'N' to force homing before G29 (internal only)
     if (motion.axes_should_home() || parser.seen_test('N')) gcode.home_all_axes();
   #endif
+  if (motion.homing_needed_error(_BV(Z_AXIS))) return false;
+
   probe.use_probing_tool();
 
   #ifdef EVENT_GCODE_BEFORE_G29
@@ -664,6 +692,8 @@ void unified_bed_leveling::G29_handle_homing_and_setup() {
     #endif
     motion.blocking_move(safe_position);
   #endif // HAS_SAFE_BED_LEVELING
+
+  return true;
 }
 
 /**
@@ -695,6 +725,7 @@ void unified_bed_leveling::G29_handle_invalidate() {
 }
 
 #if HAS_BED_PROBE
+
   /**
    * Handle tilt mesh (J parameter)
    */
@@ -706,8 +737,9 @@ void unified_bed_leveling::G29_handle_invalidate() {
       motion.blocking_move_xy(0.5f * (mesh_min.x + mesh_max.x), 0.5f * (mesh_min.y + mesh_max.y));
     #endif
     motion.report_position();
-    SET_PROBE_DEPLOYED(true);
+    SET_UBL_PROBE_DEPLOYED(true);
   }
+
 #endif // HAS_BED_PROBE
 
 /**
@@ -814,7 +846,8 @@ void unified_bed_leveling::adjust_mesh_to_mean(const bool cflag, const float off
    *   This attempts to fill in locations closest to the nozzle's start location first.
    */
   void unified_bed_leveling::probe_entire_mesh(const xy_pos_t &nearby, const bool do_ubl_mesh_map, const bool stow_probe, const bool do_furthest) {
-    probe.deploy(); // Deploy before ui.capture() to allow for PAUSE_BEFORE_DEPLOY_STOW
+
+    TERN_(PAUSE_BEFORE_DEPLOY_STOW, probe.deploy());  // Deploy before ui.capture() to allow for PAUSE_BEFORE_DEPLOY_STOW
 
     TERN_(HAS_MARLINUI_MENU, ui.capture());
     TERN_(EXTENSIBLE_UI, ExtUI::onLevelingStart());
@@ -867,12 +900,10 @@ void unified_bed_leveling::adjust_mesh_to_mean(const bool cflag, const float off
       }
       SERIAL_FLUSH(); // Prevent host M105 buffer overrun.
 
-    } while (best.pos.x >= 0 && --count);
+    } while (best.pos.x >= 0 && !marlin.isStopped() && --count);
 
-    if (TERN0(DWIN_LCD_PROUI, hmiFlag.cancel_lev))
+    if (marlin.isStopped() || TERN0(DWIN_LCD_PROUI, hmiFlag.cancel_lev))
       goto EXIT_PROBE_MESH;
-
-    GRID_LOOP(x, y) if (z_values[x][y] == HUGE_VALF) z_values[x][y] = NAN; // Restore NAN for HUGE_VALF marks
 
     TERN_(EXTENSIBLE_UI, ExtUI::onMeshUpdate(best.pos, ExtUI::G29_FINISH));
 
@@ -893,6 +924,8 @@ void unified_bed_leveling::adjust_mesh_to_mean(const bool cflag, const float off
     #endif
 
     EXIT_PROBE_MESH:
+
+    GRID_LOOP(x, y) if (z_values[x][y] == HUGE_VALF) z_values[x][y] = NAN; // Restore NAN for HUGE_VALF marks
 
     restore_ubl_active_state();
   }
@@ -915,10 +948,10 @@ void set_message_with_feedback(FSTR_P const fstr) {
   bool _click_and_hold(const clickFunc_t func=nullptr) {
     if (ui.button_pressed()) {
       ui.quick_feedback(false);         // Preserve button state for click-and-hold
-      const millis_t nxt = millis() + 1500UL;
+      const MTimeout hold_timer(1500);
       while (ui.button_pressed()) {     // Loop while the encoder is pressed. Uses hardware flag!
         marlin.idle();                  // idle, of course
-        if (ELAPSED(millis(), nxt)) {   // After 1.5 seconds
+        if (hold_timer.elapsed()) {     // After 1.5 seconds
           ui.quick_feedback();
           if (func) (*func)();
           ui.wait_for_release();
@@ -1086,7 +1119,8 @@ void set_message_with_feedback(FSTR_P const fstr) {
       param.R_repetition = 1;   // do exactly one mesh location. Otherwise use what the parser decided.
 
     #if ENABLED(UBL_MESH_EDIT_MOVES_Z)
-      const float h_offset = parser.seenval('H') ? parser.value_linear_units() : MANUAL_PROBE_START_Z;
+      const bool seenH = parser.seenval('H');
+      const float h_offset = seenH ? parser.value_linear_units() : MANUAL_PROBE_START_Z;
       if (!WITHIN(h_offset, 0, 10)) {
         SERIAL_ECHOLNPGM("Offset out of bounds. (0 to 10mm)\n");
         return;
@@ -1144,14 +1178,17 @@ void set_message_with_feedback(FSTR_P const fstr) {
       if (isnan(new_z)) new_z = 0;                        // Invalid points begin at 0
       new_z = FLOOR(new_z * 1000) * 0.001f;               // Chop off digits after the 1000ths place
 
+      TERN_(UBL_MESH_EDIT_MOVES_Z, new_z += h_offset);    // The nozzle starts 'H' above the mesh point, so edit the real Z height
+
       ui.ubl_mesh_edit_start(new_z);
+      const float start_z = ui.ubl_mesh_value();
 
       motion.set_soft_endstop_loose(true);
 
       do {
         marlin.idle_no_sleep();
         new_z = ui.ubl_mesh_value();
-        TERN_(UBL_MESH_EDIT_MOVES_Z, motion.blocking_move_z(h_offset + new_z)); // Move the nozzle as the point is edited
+        TERN_(UBL_MESH_EDIT_MOVES_Z, motion.blocking_move_z(new_z)); // Move the nozzle as the point is edited
         SERIAL_FLUSH();                                   // Prevent host M105 buffer overrun.
       } while (!ui.button_pressed());
 
@@ -1168,11 +1205,13 @@ void set_message_with_feedback(FSTR_P const fstr) {
 
       // TODO: Disable leveling here so the Z value becomes the 'native' Z value.
 
-      z_values[lpos.x][lpos.y] = new_z;                   // Save the updated Z value
+      if (new_z != start_z) {                             // With no edit leave the point as it was
+        TERN_(UBL_MESH_EDIT_MOVES_Z, if (seenH) new_z -= h_offset); // A given 'H' is the shim thickness
+        z_values[lpos.x][lpos.y] = new_z;                 // Save the updated Z value
+        TERN_(EXTENSIBLE_UI, ExtUI::onMeshUpdate(location, new_z));
+      }
 
       // TODO: Re-enable leveling here so Z is correctly based on the updated mesh.
-
-      TERN_(EXTENSIBLE_UI, ExtUI::onMeshUpdate(location, new_z));
 
       serial_delay(20);                                   // No switch noise
       ui.refresh();
@@ -1187,8 +1226,10 @@ void set_message_with_feedback(FSTR_P const fstr) {
     LCD_MESSAGE(MSG_UBL_DONE_EDITING_MESH);
     SERIAL_ECHOLNPGM("Done Editing Mesh");
 
-    if (lcd_map_control)
-      ui.goto_screen(ubl_map_screen);
+    if (lcd_map_control) {
+      const xy_int8_t c = closest_indexes(pos);           // Return to the map on the same mesh point
+      ui.goto_screen(ubl_map_screen, (GRID_MAX_POINTS_X) * _MAX(c.y, 0) + _MAX(c.x, 0));
+    }
     else
       ui.return_to_status();
   }
@@ -1705,7 +1746,7 @@ void unified_bed_leveling::smart_fill_mesh() {
     }
 
     if (DEBUGGING(LEVELING)) {
-      rotation.debug(F("rotation matrix:\n"));
+      rotation.debug(F("rotation matrix:\n"), 7);
       DEBUG_ECHOLN(F("LSF Results A="), p_float_t(lsf_results.A, 7), F("  B="), p_float_t(lsf_results.B, 7), F("  D="), p_float_t(lsf_results.D, 7));
       DEBUG_DELAY(55);
       DEBUG_ECHOLN(F("bed plane normal = ["), p_float_t(normal.x, 7), C(','), p_float_t(normal.y, 7), C(','), p_float_t(normal.z, 7), C(']'));
@@ -1806,11 +1847,13 @@ void unified_bed_leveling::smart_fill_mesh() {
   void unified_bed_leveling::g29_what_command() {
     report_state();
 
-    if (storage_slot == -1)
-      SERIAL_ECHOLNPGM("No Mesh Loaded.");
-    else
-      SERIAL_ECHOLNPGM("Mesh ", storage_slot, " Loaded.");
-    serial_delay(50);
+    #if HAS_MESH_STORAGE
+      if (storage_slot == -1)
+        SERIAL_ECHOLNPGM("No Mesh Loaded.");
+      else
+        SERIAL_ECHOLNPGM("Mesh ", storage_slot, " Loaded.");
+      serial_delay(50);
+    #endif
 
     #if ENABLED(ENABLE_LEVELING_FADE_HEIGHT)
       SERIAL_ECHOLN(F("Fade Height M420 Z"), p_float_t(planner.z_fade_height, 4));
@@ -1860,11 +1903,12 @@ void unified_bed_leveling::smart_fill_mesh() {
     SERIAL_ECHOLNPGM("z_value[][] size: ", sizeof(z_values));
     serial_delay(25);
 
-    SERIAL_ECHOLNPGM("EEPROM free for UBL: ", _hex_word(settings.meshes_end_index() - settings.meshes_start_index()));
-    serial_delay(50);
-
-    SERIAL_ECHOLNPGM("EEPROM can hold ", settings.calc_num_meshes(), " meshes.\n");
-    serial_delay(25);
+    #if HAS_MESH_STORAGE
+      SERIAL_ECHOLNPGM("EEPROM free for UBL: ", _hex_word(settings.meshes_end_index() - settings.meshes_start_index()));
+      serial_delay(50);
+      SERIAL_ECHOLNPGM("EEPROM can hold ", settings.calc_num_meshes(), " meshes.\n");
+      serial_delay(25);
+    #endif
 
     if (!sanity_check()) {
       echo_name();
@@ -1872,60 +1916,64 @@ void unified_bed_leveling::smart_fill_mesh() {
     }
   }
 
-  /**
-   * When we are fully debugged, the EEPROM dump command will get deleted also. But
-   * right now, it is good to have the extra information. Soon... we prune this.
-   */
-  void unified_bed_leveling::g29_eeprom_dump() {
-    uint8_t cccc;
+  #if HAS_MESH_STORAGE
 
-    SERIAL_ECHO_MSG("EEPROM Dump:");
-    persistentStore.access_start();
-    for (uint16_t i = 0; i < persistentStore.capacity(); i += 16) {
-      if (!(i & 0x3)) marlin.idle();
-      print_hex_word(i);
-      SERIAL_ECHOPGM(": ");
-      for (uint16_t j = 0; j < 16; j++) {
-        int pos = i + j;
-        persistentStore.read_data(pos, &cccc, sizeof(uint8_t));
-        print_hex_byte(cccc);
-        SERIAL_CHAR(' ');
+    /**
+    * When we are fully debugged, the EEPROM dump command will get deleted also. But
+    * right now, it is good to have the extra information. Soon... we prune this.
+    */
+    void unified_bed_leveling::g29_eeprom_dump() {
+      uint8_t cccc;
+
+      SERIAL_ECHO_MSG("EEPROM Dump:");
+      persistentStore.access_start();
+      for (uint16_t i = 0; i < persistentStore.capacity(); i += 16) {
+        if (!(i & 0x3)) marlin.idle();
+        print_hex_word(i);
+        SERIAL_ECHOPGM(": ");
+        for (uint16_t j = 0; j < 16; j++) {
+          int pos = i + j;
+          persistentStore.read_data(pos, &cccc, sizeof(uint8_t));
+          print_hex_byte(cccc);
+          SERIAL_CHAR(' ');
+        }
+        SERIAL_EOL();
       }
       SERIAL_EOL();
-    }
-    SERIAL_EOL();
-    persistentStore.access_finish();
-  }
-
-  /**
-   * When we are fully debugged, this may go away. But there are some valid
-   * use cases for the users. So we can wait and see what to do with it.
-   */
-  void unified_bed_leveling::g29_compare_current_mesh_to_stored_mesh() {
-    const int16_t a = settings.calc_num_meshes();
-
-    if (!a) {
-      SERIAL_ECHOLNPGM("?EEPROM storage not available.");
-      return;
+      persistentStore.access_finish();
     }
 
-    if (!parser.has_value() || !WITHIN(parser.value_int(), 0, a - 1)) {
-      SERIAL_ECHOLN(F("?Invalid "), F("storage slot.\n?Use 0 to "), a - 1);
-      return;
+    /**
+    * When we are fully debugged, this may go away. But there are some valid
+    * use cases for the users. So we can wait and see what to do with it.
+    */
+    void unified_bed_leveling::g29_compare_current_mesh_to_stored_mesh() {
+      const int16_t a = settings.calc_num_meshes();
+
+      if (!a) {
+        SERIAL_ECHOLNPGM("?EEPROM storage not available.");
+        return;
+      }
+
+      if (!parser.has_value() || !WITHIN(parser.value_int(), 0, a - 1)) {
+        SERIAL_ECHOLN(F("?Invalid "), F("storage slot. (0.."), a - 1, C(')'));
+        return;
+      }
+
+      param.KLS_storage_slot = (int8_t)parser.value_int();
+
+      float tmp_z_values[GRID_MAX_POINTS_X][GRID_MAX_POINTS_Y];
+      settings.load_mesh(param.KLS_storage_slot, &tmp_z_values);
+
+      SERIAL_ECHOLNPGM("Subtracting mesh in slot ", param.KLS_storage_slot, " from current mesh.");
+
+      GRID_LOOP(x, y) {
+        z_values[x][y] -= tmp_z_values[x][y];
+        TERN_(EXTENSIBLE_UI, ExtUI::onMeshUpdate(x, y, z_values[x][y]));
+      }
     }
 
-    param.KLS_storage_slot = (int8_t)parser.value_int();
-
-    float tmp_z_values[GRID_MAX_POINTS_X][GRID_MAX_POINTS_Y];
-    settings.load_mesh(param.KLS_storage_slot, &tmp_z_values);
-
-    SERIAL_ECHOLNPGM("Subtracting mesh in slot ", param.KLS_storage_slot, " from current mesh.");
-
-    GRID_LOOP(x, y) {
-      z_values[x][y] -= tmp_z_values[x][y];
-      TERN_(EXTENSIBLE_UI, ExtUI::onMeshUpdate(x, y, z_values[x][y]));
-    }
-  }
+  #endif // HAS_MESH_STORAGE
 
 #endif // UBL_DEVEL_DEBUGGING
 

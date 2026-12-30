@@ -130,6 +130,8 @@ volatile uint8_t Planner::block_buffer_head,    // Index of the next block to be
                  Planner::block_buffer_nonbusy, // Index of the first non-busy block
                  Planner::block_buffer_tail;    // Index of the busy block, if any
 uint16_t Planner::cleaning_buffer_counter;      // A counter to disable queuing of blocks
+bool Planner::homing_in_progress, // = false
+     Planner::homing_aborted;     // = false
 uint8_t Planner::delay_before_delivering;       // Delay block delivery so initial blocks in an empty queue may merge
 
 #if ENABLED(EDITABLE_STEPS_PER_UNIT)
@@ -176,6 +178,7 @@ uint32_t Planner::max_acceleration_steps_per_s2[DISTINCT_AXES]; // (steps/s^2) D
 #if HAS_EXTRUDERS
   int16_t Planner::flow_percentage[EXTRUDERS] = ARRAY_BY_EXTRUDERS1(100); // Extrusion factor for each extruder
   float Planner::e_factor[EXTRUDERS] = ARRAY_BY_EXTRUDERS1(1.0f); // The flow percentage and volumetric multiplier combine to scale E movement
+  float Planner::e_step_remainder[EXTRUDERS] = ARRAY_BY_EXTRUDERS1(0.0f); // Fraction of a step left over from scaling E, carried to the next block
 #endif
 
 #if HAS_VOLUMETRIC_EXTRUSION
@@ -219,6 +222,7 @@ uint32_t Planner::acceleration_long_cutoff;
 
 xyze_float_t Planner::previous_speed;
 float Planner::previous_nominal_speed;
+float Planner::dropped_mm;
 
 #if ENABLED(DISABLE_OTHER_EXTRUDERS)
   last_move_t Planner::extruder_last_move[E_STEPPERS] = { 0 };
@@ -921,7 +925,7 @@ void Planner::calculate_trapezoid_for_block(block_t * const block, const float e
        * the segments are usually too small.
        */
       if (cutter.cutter_mode == CUTTER_MODE_CONTINUOUS
-        && planner.laser_inline.status.isPowered && planner.laser_inline.status.isEnabled
+        && block->laser.status.isPowered && block->laser.status.isEnabled
       ) {
         if (block->laser.power > 0) {
           NOLESS(block->laser.power, laser_power_floor);
@@ -1206,51 +1210,6 @@ void Planner::recalculate(const float safe_exit_speed_sqr) {
 }
 
 /**
- * Apply fan speeds
- */
-#if HAS_FAN
-
-  void Planner::sync_fan_speeds(uint8_t (&fan_speed)[FAN_COUNT]) {
-
-    #if ENABLED(FAN_SOFT_PWM)
-      #define _FAN_SET(F) thermalManager.soft_pwm_amount_fan[F] = CALC_FAN_SPEED(fan_speed[F]);
-    #else
-      #define _FAN_SET(F) hal.set_pwm_duty(pin_t(PART_COOLING_FAN##F##_PIN), CALC_FAN_SPEED(fan_speed[F]));
-    #endif
-    #define FAN_SET(F) do{ kickstart_fan(fan_speed, ms, F); _FAN_SET(F); }while(0)
-
-    const millis_t ms = millis();
-    TERN_(HAS_FAN0, FAN_SET(0)); TERN_(HAS_FAN1, FAN_SET(1));
-    TERN_(HAS_FAN2, FAN_SET(2)); TERN_(HAS_FAN3, FAN_SET(3));
-    TERN_(HAS_FAN4, FAN_SET(4)); TERN_(HAS_FAN5, FAN_SET(5));
-    TERN_(HAS_FAN6, FAN_SET(6)); TERN_(HAS_FAN7, FAN_SET(7));
-  }
-
-  #if FAN_KICKSTART_TIME
-
-    void Planner::kickstart_fan(uint8_t (&fan_speed)[FAN_COUNT], const millis_t &ms, const uint8_t f) {
-      static millis_t fan_kick_end[FAN_COUNT] = { 0 };
-      #if ENABLED(FAN_KICKSTART_LINEAR)
-        static uint8_t set_fan_speed[FAN_COUNT] = { 0 };
-      #endif
-      if (fan_speed[f] > FAN_OFF_PWM) {
-        const bool first_kick = fan_kick_end[f] == 0 && TERN1(FAN_KICKSTART_LINEAR, fan_speed[f] > set_fan_speed[f]);
-        if (first_kick)
-          fan_kick_end[f] = ms + MUL_TERN(FAN_KICKSTART_LINEAR, FAN_KICKSTART_TIME, (fan_speed[f] - set_fan_speed[f]) / 255);
-        if (first_kick || PENDING(ms, fan_kick_end[f])) {
-          fan_speed[f] = FAN_KICKSTART_POWER;
-          return;
-        }
-      }
-      fan_kick_end[f] = 0;
-      TERN_(FAN_KICKSTART_LINEAR, set_fan_speed[f] = fan_speed[f]);
-    }
-
-  #endif
-
-#endif // HAS_FAN
-
-/**
  * Maintain fans, paste extruder pressure, spindle/laser power
  */
 void Planner::check_axes_activity() {
@@ -1259,9 +1218,7 @@ void Planner::check_axes_activity() {
     xyze_bool_t axis_active = { false };
   #endif
 
-  #if HAS_FAN && DISABLED(LASER_SYNCHRONOUS_M106_M107)
-    #define HAS_TAIL_FAN_SPEED 1
-    static uint8_t tail_fan_speed[FAN_COUNT] = ARRAY_N_1(FAN_COUNT, 13);
+  #if HAS_TAIL_FAN_SPEED
     bool fans_need_update = false;
   #endif
 
@@ -1282,10 +1239,11 @@ void Planner::check_axes_activity() {
 
     #if HAS_TAIL_FAN_SPEED
       FANS_LOOP(i) {
-        const uint8_t spd = thermalManager.scaledFanSpeed(i, block->fan_speed[i]);
-        if (tail_fan_speed[i] != spd) {
+        Fan &fan = fans[i];
+        const uint8_t spd = fan.scaled_speed(block->fan_speed[i]);
+        if (fan.tail_speed != spd) {
+          fan.tail_speed = spd;
           fans_need_update = true;
-          tail_fan_speed[i] = spd;
         }
       }
     #endif
@@ -1319,10 +1277,11 @@ void Planner::check_axes_activity() {
 
     #if HAS_TAIL_FAN_SPEED
       FANS_LOOP(i) {
-        const uint8_t spd = thermalManager.scaledFanSpeed(i);
-        if (tail_fan_speed[i] != spd) {
+        Fan &fan = fans[i];
+        const uint8_t spd = fan.scaled_speed();
+        if (fan.tail_speed != spd) {
           fans_need_update = true;
-          tail_fan_speed[i] = spd;
+          fan.tail_speed = spd;
         }
       }
     #endif
@@ -1339,15 +1298,15 @@ void Planner::check_axes_activity() {
   #if HAS_DISABLE_AXES
     LOGICAL_AXIS_CODE(
       if (TERN0(DISABLE_E, !axis_active.e)) stepper.disable_e_steppers(),
-      if (TERN0(DISABLE_X, !axis_active.x)) stepper.disable_axis(X_AXIS),
-      if (TERN0(DISABLE_Y, !axis_active.y)) stepper.disable_axis(Y_AXIS),
-      if (TERN0(DISABLE_Z, !axis_active.z)) stepper.disable_axis(Z_AXIS),
-      if (TERN0(DISABLE_I, !axis_active.i)) stepper.disable_axis(I_AXIS),
-      if (TERN0(DISABLE_J, !axis_active.j)) stepper.disable_axis(J_AXIS),
-      if (TERN0(DISABLE_K, !axis_active.k)) stepper.disable_axis(K_AXIS),
-      if (TERN0(DISABLE_U, !axis_active.u)) stepper.disable_axis(U_AXIS),
-      if (TERN0(DISABLE_V, !axis_active.v)) stepper.disable_axis(V_AXIS),
-      if (TERN0(DISABLE_W, !axis_active.w)) stepper.disable_axis(W_AXIS)
+      if (TERN0(DISABLE_X, !axis_active.x)) stepper.disable_axis(X_AXIS, true),
+      if (TERN0(DISABLE_Y, !axis_active.y)) stepper.disable_axis(Y_AXIS, true),
+      if (TERN0(DISABLE_Z, !axis_active.z)) stepper.disable_axis(Z_AXIS, true),
+      if (TERN0(DISABLE_I, !axis_active.i)) stepper.disable_axis(I_AXIS, true),
+      if (TERN0(DISABLE_J, !axis_active.j)) stepper.disable_axis(J_AXIS, true),
+      if (TERN0(DISABLE_K, !axis_active.k)) stepper.disable_axis(K_AXIS, true),
+      if (TERN0(DISABLE_U, !axis_active.u)) stepper.disable_axis(U_AXIS, true),
+      if (TERN0(DISABLE_V, !axis_active.v)) stepper.disable_axis(V_AXIS, true),
+      if (TERN0(DISABLE_W, !axis_active.w)) stepper.disable_axis(W_AXIS, true)
     );
   #endif
 
@@ -1355,7 +1314,13 @@ void Planner::check_axes_activity() {
   // Update Fan speeds
   // Only if synchronous M106/M107 is disabled
   //
-  TERN_(HAS_TAIL_FAN_SPEED, if (fans_need_update) sync_fan_speeds(tail_fan_speed));
+  #if HAS_TAIL_FAN_SPEED
+    // A kickstarting fan needs a sync to drop to its speed when the kickstart time ends
+    #if FAN_KICKSTART_TIME
+      FANS_LOOP(i) if (fans[i].kicking) fans_need_update = true;
+    #endif
+    if (fans_need_update) Fan::sync_speeds<true>();
+  #endif
 
   // Update hotend temperature based on extruder speed
   TERN_(AUTOTEMP, thermalManager.autotemp_task());
@@ -1558,6 +1523,9 @@ void Planner::check_axes_activity() {
 
 void Planner::quick_stop() {
 
+  // A quick stop during G28 aborts the whole homing procedure
+  if (homing_in_progress) homing_aborted = true;
+
   /**
    * Remove all the queued blocks.
    * NOTE: This function is NOT called from the Stepper ISR,
@@ -1583,6 +1551,10 @@ void Planner::quick_stop() {
 
   // Make sure to drop any attempt of queuing moves for 1 second
   cleaning_buffer_counter = TEMP_TIMER_FREQUENCY;
+
+  // The dropped blocks may hold the M107 that turns a fan-header laser off,
+  // so the beam would stay on with the head stopped. Turn it off here.
+  TERN_(LASER_SYNCHRONOUS_M106_M107, Fan::laser_off());
 
   // Reenable Stepper ISR
   if (was_enabled) stepper.wake_up();
@@ -1619,6 +1591,14 @@ float Planner::triggered_position_mm(const AxisEnum axis) {
   return result * mm_per_step[axis];
 }
 
+/**
+ * The Planner is busy when one of these conditions is true:
+ *   - It has blocks queued
+ *   - The cleaning buffer counter is set (running out moves)
+ *   - The closed loop controller is waiting
+ *   - The ZV Input Shaper (standard motion) still has events
+ *   - FT Motion is busy
+ */
 bool Planner::busy() {
   return (has_blocks_queued() || cleaning_buffer_counter
       || TERN0(EXTERNAL_CLOSED_LOOP_CONTROLLER, CLOSED_LOOP_WAITING())
@@ -1670,7 +1650,13 @@ float Planner::get_axis_position_mm(const AxisEnum axis) {
 
       if (was_enabled) stepper.wake_up();
 
-      axis_steps = ((axis == CORE_AXIS_1) ? p1 - p2 : p2);
+      // Unmix the joined axis. This must be the exact inverse of the mixing
+      // done by Stepper::_set_position and by the block step counts below.
+      #if ENABLED(MARKFORGED_XY)
+        axis_steps = (axis == CORE_AXIS_1) ? p1 TERN(MARKFORGED_INVERSE, +, -) p2 : p2;
+      #else
+        axis_steps = (axis == CORE_AXIS_2) ? p2 TERN(MARKFORGED_INVERSE, +, -) p1 : p1;
+      #endif
     }
     else
       axis_steps = DIFF_TERN(BACKLASH_COMPENSATION, stepper.position(axis), backlash.get_applied_steps(axis));
@@ -1698,7 +1684,9 @@ float Planner::get_axis_position_mm(const AxisEnum axis) {
 /**
  * Block until the planner is finished processing
  */
-void Planner::synchronize() { while (busy()) marlin.idle(); }
+void Planner::synchronize() {
+  while (busy()) marlin.idle();
+}
 
 /**
  * @brief Add a new linear movement to the planner queue (in terms of steps).
@@ -1725,7 +1713,7 @@ bool Planner::_buffer_steps(const xyze_long_t &target
   // If we are cleaning, do not accept queuing of movements
   // This must be after get_next_free_block() because it calls idle()
   // where cleaning_buffer_counter can be changed
-  if (cleaning_buffer_counter) return false;
+  if (cleaning_buffer_counter || homing_aborted || TERN0(LASER_DOOR_INTERLOCK, cutter.door_drop_moves)) return false;
 
   // Fill the block with the specified movement
   float minimum_planner_speed_sqr;
@@ -1760,8 +1748,12 @@ bool Planner::_buffer_steps(const xyze_long_t &target
     minimum_planner_speed_sqr
   );
 
-  // Recalculate and optimize trapezoidal speed profiles
-  recalculate(safe_exit_speed_sqr);
+  // Recalculate and optimize trapezoidal speed profiles.
+  // CJ planner ignores trapezoidal entry/exit speeds — it runs its own
+  // jolt-aware passes via planNext(). Blocks are marked recalculate=false
+  // above, so skip the expensive reverse/forward pass and trapezoid calc.
+  const bool is_jolt = TERN0(FTM_CONSTANT_JOLT, ftMotion.cfg.active && ftMotion.cfg.trajectory_type == TrajectoryType::CONSTANT_JOLT);
+  if (!is_jolt) recalculate(safe_exit_speed_sqr);
 
   // Movement successfully queued!
   return true;
@@ -1904,7 +1896,18 @@ bool Planner::_populate_block(
   #if HAS_EXTRUDERS
     dm.e = (steps_dist.e > 0);
     const float esteps_float = steps_dist.e * e_factor[extruder];
-    const uint32_t esteps = ABS(esteps_float);
+
+    // The planner position moves by the whole unscaled E distance, so any part of the scaled E that doesn't make a whole step
+    // would be lost for good (with flow < 100% or volumetric extrusion, up to a step per block, which is most of the
+    // filament on short segments). Round to whole steps and carry the remainder into the next block.
+    int32_t esteps_whole = 0;
+    if (steps_dist.e) {
+      const float esteps_wanted = esteps_float + e_step_remainder[extruder];
+      esteps_whole = lroundf(esteps_wanted);
+      if ((esteps_whole < 0) != (steps_dist.e < 0)) esteps_whole = 0;  // Never step against the direction of the move
+      e_step_remainder[extruder] = esteps_wanted - float(esteps_whole);
+    }
+    const uint32_t esteps = ABS(esteps_whole);
   #else
     constexpr uint32_t esteps = 0;
   #endif
@@ -1921,10 +1924,16 @@ bool Planner::_populate_block(
    * only set by apply_power().
    */
   #if HAS_CUTTER
+    #if HAS_LASER_STEP_SYNC
+      // A reused block may hold an old raster or pulse setup
+      block->laser.sync_count = 0;
+      block->laser.status.isRaster = block->laser.status.isPulsed = false;
+    #endif
+
     switch (cutter.cutter_mode) {
       default: break;
 
-      case CUTTER_MODE_STANDARD: block->cutter_power = cutter.power; break;
+      case CUTTER_MODE_STANDARD: block->cutter_power = TERN0(LASER_FEATURE, cutter.travel_move) ? 0 : cutter.power; break;
 
       #if ENABLED(LASER_FEATURE)
         /**
@@ -1935,11 +1944,21 @@ bool Planner::_populate_block(
         case CUTTER_MODE_CONTINUOUS:
           block->laser.power = laser_inline.power;
           block->laser.status = laser_inline.status;
+          #if ENABLED(LASER_RASTER)
+            if (laser_inline.status.isRaster) {
+              block->laser.sync_count = laser_inline.raster_count;
+              block->laser.raster_row = laser_inline.raster_row;
+            }
+          #endif
           break;
 
         case CUTTER_MODE_DYNAMIC:
           if (cutter.laser_feedrate_changed())  // Only process changes in rate
-            block->laser.power = laser_inline.power = cutter.calc_dynamic_power();
+            laser_inline.power = cutter.calc_dynamic_power();
+          block->laser.power = laser_inline.power;
+          block->laser.status = laser_inline.status;
+          // Dynamic power is continuous. Pulses (and their spacing) belong to continuous mode moves.
+          TERN_(LASER_PULSED, block->laser.status.isPulsed = false);
           break;
       #endif
     }
@@ -2001,14 +2020,14 @@ bool Planner::_populate_block(
     dist_mm.c = CORESIGN(dy - dz);
   #elif ENABLED(MARKFORGED_XY)
     XYZ_CODE(
-      dist_mm.a = dx TERN(MARKFORGED_INVERSE, +, -) dy,
+      dist_mm.a = dx TERN(MARKFORGED_INVERSE, -, +) dy,
       dist_mm.b = dy,
       dist_mm.z = dz
     );
   #elif ENABLED(MARKFORGED_YX)
     XYZ_CODE(
       dist_mm.a = dx,
-      dist_mm.b = dy TERN(MARKFORGED_INVERSE, +, -) dx,
+      dist_mm.b = dy TERN(MARKFORGED_INVERSE, -, +) dx,
       dist_mm.z = dz
     );
   #else
@@ -2042,9 +2061,14 @@ bool Planner::_populate_block(
   }
   else {
     // Use a provided move length (e.g., always provided by Kinematic robots)
-    if (/* ANY(DELTA, IS_SCARA, TPARA) || */ hints.millimeters)
-      block->millimeters = hints.millimeters;
+    if (/* ANY(DELTA, IS_SCARA, TPARA) || */ hints.millimeters) {
+      // Add the length of any preceding segments dropped as too short, since
+      // the planner position wasn't advanced, so this block covers them too.
+      block->millimeters = hints.millimeters + dropped_mm;
+      dropped_mm = 0;
+    }
     else {
+      dropped_mm = 0; // Any dropped distance is included below
       // Calculate move length from axis positions
       const xyze_pos_t displacement = LOGICAL_AXIS_ARRAY(
         dist_mm.e,
@@ -2085,14 +2109,35 @@ bool Planner::_populate_block(
   );
 
   // Bail if this is a "zero-length" block
-  if (block->step_event_count < MIN_STEPS_PER_SEGMENT) return false;
+  if (block->step_event_count < MIN_STEPS_PER_SEGMENT) {
+    // Remember the length of a dropped segment. The next block will cover it.
+    dropped_mm += hints.millimeters;
+    return false;
+  }
+
+  #if ENABLED(LASER_PULSED)
+    // Spread pulses along a pulsed laser move, keeping the spacing from one move to the next
+    if (block->laser.status.isPulsed && block->laser.status.isPowered && block->laser.power) {
+      const uint16_t phase = LROUND(cutter.pulse_phase * (LASER_PULSE_SCALE));
+      cutter.pulse_phase += _MIN(block->millimeters * cutter.pulses_per_mm, 65535.0f);
+      const uint32_t end_phase = LROUND(cutter.pulse_phase * (LASER_PULSE_SCALE));
+      block->laser.pulse_phase = phase;
+      block->laser.sync_count = end_phase - phase;
+      // Drop the pulses fired in this block, going by the rounded value used by the Stepper ISR
+      if (end_phase) cutter.pulse_phase -= (end_phase - 1) / (LASER_PULSE_SCALE);
+    }
+    else {
+      block->laser.status.isPulsed = false;
+      cutter.pulse_phase = 1.0f;            // The next pulsed cut starts with a pulse
+    }
+  #endif
 
   E_TERN_(block->extruder = extruder);
 
   TERN_(MIXING_EXTRUDER, mixer.populate_block(block->b_color));
 
   #if HAS_FAN
-    FANS_LOOP(i) block->fan_speed[i] = thermalManager.fan_speed[i];
+    FANS_LOOP(i) block->fan_speed[i] = fans[i].speed;
   #endif
 
   #if ENABLED(BARICUDA)
@@ -2464,7 +2509,7 @@ bool Planner::_populate_block(
     block->e_step_ratio_q30 = block->direction_bits.e ? ratio : -ratio;
 
     #if ENABLED(INPUT_SHAPING_E_SYNC)
-      const uint32_t xy_steps = TERN0(INPUT_SHAPING_X, block->steps.x) + TERN0(INPUT_SHAPING_Y, block->steps.y);
+      const uint32_t xy_steps = block->steps.x + block->steps.y;
       block->xy_length_inv_q30 = xy_steps ? (_BV32(30) / xy_steps) : 0;
     #endif
   #endif
@@ -2714,24 +2759,24 @@ bool Planner::_populate_block(
     #endif // HAS_ROUGH_LIN_ADVANCE
 
     xyze_float_t speed_diff = current_speed;
-    float vmax_junction;
+    float vmax_junc;
     if (!moves_queued || UNEAR_ZERO(previous_nominal_speed)) {
       // Limited by a jerk to/from full halt.
-      vmax_junction = block->nominal_speed;
+      vmax_junc = block->nominal_speed;
     }
     else {
       // Compute the maximum velocity allowed at a joint of two successive segments.
 
       // The junction velocity will be shared between successive segments. Limit the junction velocity to their minimum.
-      // Scale per-axis velocities for the same vmax_junction.
+      // Scale per-axis velocities for the same vmax_junc.
       if (block->nominal_speed < previous_nominal_speed) {
-        vmax_junction = block->nominal_speed;
-        const float previous_scale = vmax_junction / previous_nominal_speed;
+        vmax_junc = block->nominal_speed;
+        const float previous_scale = vmax_junc / previous_nominal_speed;
         LOOP_LOGICAL_AXES(i) speed_diff[i] -= previous_speed[i] * previous_scale;
       }
       else {
-        vmax_junction = previous_nominal_speed;
-        const float current_scale = vmax_junction / block->nominal_speed;
+        vmax_junc = previous_nominal_speed;
+        const float current_scale = vmax_junc / block->nominal_speed;
         LOOP_LOGICAL_AXES(i) speed_diff[i] = speed_diff[i] * current_scale - previous_speed[i];
       }
     }
@@ -2743,7 +2788,7 @@ bool Planner::_populate_block(
       const float jerk = ABS(speed_diff[i]), maxj = max_j[i];
       if (jerk * v_factor > maxj) v_factor = maxj / jerk;
     }
-    vmax_junction_sqr = sq(vmax_junction * v_factor);
+    vmax_junction_sqr = sq(vmax_junc * v_factor);
 
   #endif // CLASSIC_JERK
 
@@ -2753,6 +2798,14 @@ bool Planner::_populate_block(
 
   // Max entry speed of this block equals the max exit speed of the previous block.
   block->max_entry_speed_sqr = vmax_junction_sqr;
+
+  #if ENABLED(FTM_CONSTANT_JOLT)
+    const bool is_jolt = ftMotion.cfg.active && ftMotion.cfg.trajectory_type == TrajectoryType::CONSTANT_JOLT;
+    if (is_jolt) block->vmax_junction = SQRT(vmax_junction_sqr);
+  #else
+    constexpr bool is_jolt = false;
+  #endif
+
   // Set entry speed. The reverse and forward passes will optimize it later.
   block->entry_speed_sqr = minimum_planner_speed_sqr;
   // Set min entry speed. Rarely it could be higher than the previous nominal speed but that's ok.
@@ -2762,7 +2815,9 @@ bool Planner::_populate_block(
   TERN_(HAS_STANDARD_MOTION, block->initial_rate = 0);
   TERN_(FT_MOTION, block->entry_speed = 0);
 
-  block->flag.recalculate = true;
+  // CJ planner runs its own jolt-aware passes — blocks are ready immediately.
+  // recalculate() is also skipped below, so no code will re-set this flag.
+  block->flag.recalculate = !is_jolt;
 
   // Update previous path unit_vector and nominal speed
   previous_speed = current_speed;
@@ -2784,7 +2839,7 @@ bool Planner::_populate_block(
 
 /**
  * @brief Add a block to the buffer that just updates the position.
- * @details Supports LASER_SYNCHRONOUS_M106_M107 and LASER_POWER_SYNC power sync block buffer queueing.
+ * @details Supports LASER_SYNCHRONOUS_M106_M107 sync block buffer queueing.
  *
  * @param sync_flag  The sync flag to set, determining the type of sync the block will do
  */
@@ -2805,14 +2860,8 @@ void Planner::buffer_sync_block(const BlockFlagBit sync_flag/*=BLOCK_BIT_SYNC_PO
   #endif
 
   #if ENABLED(LASER_SYNCHRONOUS_M106_M107)
-    FANS_LOOP(i) block->fan_speed[i] = thermalManager.fan_speed[i];
+    FANS_LOOP(i) block->fan_speed[i] = fans[i].speed;
   #endif
-
-  /**
-   * M3-based power setting can be processed inline with a laser power sync block.
-   * During active moves cutter.power is processed immediately, otherwise on the next move.
-   */
-  TERN_(LASER_POWER_SYNC, block->laser.power = cutter.power);
 
   // If this is the first added movement, reload the delay, otherwise, cancel it.
   if (block_buffer_head == block_buffer_tail) {
@@ -3001,19 +3050,11 @@ bool Planner::buffer_line(const xyze_pos_t &cart, const feedRate_t fr_mm_s
     if (!hints.millimeters)
       ph.millimeters = motion.get_move_distance(xyze_pos_t(cart_dist_mm) OPTARG(HAS_ROTATIONAL_AXES, ph.cartesian_move));
 
-    #if DISABLED(FEEDRATE_SCALING)
+    #if DISABLED(POLAR_FEEDRATE_SCALING)
 
       const feedRate_t feedrate = fr_mm_s;
 
-    #elif IS_SCARA
-
-      // For SCARA scale the feedrate from mm/s to degrees/s
-      // i.e., Complete the angular vector in the given time.
-      const float duration_recip = hints.inv_duration ?: fr_mm_s / ph.millimeters;
-      const xyz_pos_t diff = motion.delta - position_float;
-      const feedRate_t feedrate = diff.magnitude() * duration_recip;
-
-    #elif ENABLED(POLAR)
+    #else
 
       /**
        * Motion problem for Polar axis near center / origin:
@@ -3055,7 +3096,7 @@ bool Planner::buffer_line(const xyze_pos_t &cart, const feedRate_t fr_mm_s
       }
       const feedRate_t feedrate = calculated_feedrate;
 
-    #endif // POLAR && FEEDRATE_SCALING
+    #endif // POLAR_FEEDRATE_SCALING
 
     TERN_(HAS_EXTRUDERS, motion.delta.e = machine.e);
     if (buffer_segment(motion.delta OPTARG(HAS_DIST_MM_ARG, cart_dist_mm), feedrate, extruder, ph)) {
@@ -3072,6 +3113,30 @@ bool Planner::buffer_line(const xyze_pos_t &cart, const feedRate_t fr_mm_s
 
 } // buffer_line()
 
+#if HAS_EXTRUDERS
+
+  bool Planner::buffer_e_move(const float de_mm, const feedRate_t fr_mm_s, const uint8_t extruder/*=motion.extruder*/) {
+
+    // Target the planner's end position in machine space (steps to mm), changing only E.
+    // 'position.e' is in steps of the last extruder, which may differ from 'extruder'.
+    abce_pos_t target;
+    LOOP_NUM_AXES(i) target[i] = position[i] * mm_per_step[i];
+    target.e = position.e * mm_per_step[E_AXIS_N(TERN(DISTINCT_E_FACTORS, last_extruder, extruder))] + de_mm;
+
+    #if HAS_DIST_MM_ARG
+      xyze_float_t cart_dist_mm = {};
+      cart_dist_mm.e = de_mm;
+    #endif
+
+    if (!buffer_segment(target OPTARG(HAS_DIST_MM_ARG, cart_dist_mm), fr_mm_s, extruder)) return false;
+
+    // Keep the cartesian E in step with the queued move
+    TERN_(IS_KINEMATIC, position_cart.e += de_mm);
+    return true;
+  }
+
+#endif // HAS_EXTRUDERS
+
 #if ENABLED(DIRECT_STEPPING)
 
   void Planner::buffer_page(const page_idx_t page_idx, const uint8_t extruder, const uint16_t num_steps) {
@@ -3086,10 +3151,24 @@ bool Planner::buffer_line(const xyze_pos_t &cart, const feedRate_t fr_mm_s
     block->flag.reset(BLOCK_BIT_PAGE);
 
     #if HAS_FAN
-      FANS_LOOP(i) block->fan_speed[i] = thermalManager.fan_speed[i];
+      FANS_LOOP(i) block->fan_speed[i] = fans[i].speed;
     #endif
 
     E_TERN_(block->extruder = extruder);
+
+    #if HAS_CUTTER
+      // A page carries no laser power of its own, and the block may hold an old move's
+      block->cutter_power = cutter.power;
+      #if ENABLED(LASER_FEATURE)
+        block->laser.power = 0;
+        block->laser.status = laser_inline.status;
+        block->laser.status.isPowered = false;
+        #if HAS_LASER_STEP_SYNC
+          block->laser.sync_count = 0;
+          block->laser.status.isRaster = block->laser.status.isPulsed = false;
+        #endif
+      #endif
+    #endif
 
     block->page_idx = page_idx;
 
@@ -3134,10 +3213,14 @@ bool Planner::buffer_line(const xyze_pos_t &cart, const feedRate_t fr_mm_s
  */
 void Planner::set_machine_position_mm(const abce_pos_t &abce) {
 
+  // After an aborted G28 only the stepper counts are correct. Don't overwrite them.
+  if (homing_aborted) return;
+
   // When FT Motion is enabled, call synchronize() here instead of generating a sync block
   if (TERN0(FT_MOTION, ftMotion.cfg.active)) synchronize();
 
   TERN_(DISTINCT_E_FACTORS, last_extruder = motion.extruder);
+  dropped_mm = 0;
   TERN_(HAS_POSITION_FLOAT, position_float = abce);
   position.set(
     LOGICAL_AXIS_LIST(
@@ -3235,11 +3318,8 @@ void Planner::refresh_acceleration_rates() {
 void Planner::refresh_positioning() {
   #if ENABLED(EDITABLE_STEPS_PER_UNIT)
     LOOP_DISTINCT_AXES(i) mm_per_step[i] = 1.0f / settings.axis_steps_per_mm[i];
-    #if ALL(NONLINEAR_EXTRUSION, SMOOTH_LIN_ADVANCE)
-      stepper.nle.q30.A = _BV32(30) * (stepper.nle.settings.coeff.A * sq(mm_per_step[E_AXIS_N(0)]));
-      stepper.nle.q30.B = _BV32(30) * (stepper.nle.settings.coeff.B * mm_per_step[E_AXIS_N(0)]);
-    #endif
   #endif
+  TERN_(SMOOTH_LIN_ADVANCE, TERN_(NONLINEAR_EXTRUSION, stepper.refresh_nle_q30()));
   set_position_mm(motion.position);
   refresh_acceleration_rates();
 }

@@ -331,7 +331,7 @@ void menu_main() {
           // Menu display issue on item removal with multi language selection menu
           #define M22_ITEM(T) do{ \
             ACTION_ITEM(T, []{ \
-              queue.inject(F("M22")); encoderTopLine -= (encoderTopLine > 0); ui.refresh(); \
+              queue.inject(F("M22")); menuTopIndex -= (menuTopIndex > 0); ui.refresh(); \
             }); \
           }while(0)
         #else
@@ -463,11 +463,8 @@ void menu_main() {
 
   #if ENABLED(CUSTOM_MENU_MAIN)
     if (TERN1(CUSTOM_MENU_MAIN_ONLY_IDLE, !busy)) {
-      #ifdef CUSTOM_MENU_MAIN_TITLE
-        SUBMENU_F(F(CUSTOM_MENU_MAIN_TITLE), custom_menus_main);
-      #else
-        SUBMENU(MSG_CUSTOM_COMMANDS, custom_menus_main);
-      #endif
+      // language_en.h defaults CUSTOM_MENU_MAIN_TITLE to an empty string
+      SUBMENU_F(sizeof(CUSTOM_MENU_MAIN_TITLE) > 1 ? F(CUSTOM_MENU_MAIN_TITLE) : GET_TEXT_F(MSG_CUSTOM_COMMANDS), custom_menus_main);
     }
   #endif
 
